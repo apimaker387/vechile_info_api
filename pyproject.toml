@@ -1,0 +1,2 @@
+[tool.vercel]
+entrypoint = "vec_api:app"
