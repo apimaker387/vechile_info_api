@@ -3,7 +3,6 @@ import os
 import random
 import re
 import sys
-import threading
 import time
 import requests
 from flask import Flask, jsonify, request
@@ -20,87 +19,71 @@ DEFAULT_UA = (
 
 
 class RequestRateLimiter:
-    """Thread-safe minimum spacing between outgoing requests."""
+    """Simple spacing helper for outgoing requests."""
 
-    def __init__(self, min_interval: float = 0.6, jitter: float = 0.25):
+    def __init__(self, min_interval: float = 0.3, jitter: float = 0.15):
         self.min_interval = min_interval
         self.jitter = jitter
-        self._lock = threading.Lock()
         self._next_allowed = 0.0
 
     def wait(self) -> None:
-        with self._lock:
-            now = time.monotonic()
-            if now < self._next_allowed:
-                time.sleep(self._next_allowed - now)
-            delay = self.min_interval + random.uniform(0.0, self.jitter)
-            self._next_allowed = time.monotonic() + delay
+        now = time.monotonic()
+        if now < self._next_allowed:
+            time.sleep(min(self._next_allowed - now, 1.5))
+        delay = self.min_interval + random.uniform(0.0, self.jitter)
+        self._next_allowed = time.monotonic() + delay
 
 
 class TTLCache:
-    """Thread-safe in-memory cache to absorb duplicate burst hits."""
+    """In-memory TTL cache for repeat hits within the same warm instance."""
 
-    def __init__(self, ttl_seconds: int = 300, max_size: int = 512):
+    def __init__(self, ttl_seconds: int = 300, max_size: int = 256):
         self.ttl_seconds = ttl_seconds
         self.max_size = max_size
-        self._lock = threading.Lock()
         self._store: dict[str, tuple[float, dict]] = {}
 
     def get(self, key: str) -> dict | None:
         now = time.monotonic()
-        with self._lock:
-            item = self._store.get(key)
-            if not item:
-                return None
-            expires_at, value = item
-            if now >= expires_at:
-                self._store.pop(key, None)
-                return None
-            return dict(value)
+        item = self._store.get(key)
+        if not item:
+            return None
+        expires_at, value = item
+        if now >= expires_at:
+            self._store.pop(key, None)
+            return None
+        return dict(value)
 
     def set(self, key: str, value: dict) -> None:
         now = time.monotonic()
-        with self._lock:
+        if len(self._store) >= self.max_size:
+            expired = [k for k, (exp, _) in self._store.items() if now >= exp]
+            for k in expired:
+                self._store.pop(k, None)
             if len(self._store) >= self.max_size:
-                expired_keys = [
-                    k for k, (exp, _) in self._store.items() if now >= exp
-                ]
-                for k in expired_keys:
-                    self._store.pop(k, None)
-                if len(self._store) >= self.max_size:
-                    oldest_key = next(iter(self._store))
-                    self._store.pop(oldest_key, None)
-            self._store[key] = (now + self.ttl_seconds, dict(value))
+                oldest = next(iter(self._store))
+                self._store.pop(oldest, None)
+        self._store[key] = (now + self.ttl_seconds, dict(value))
 
 
 class VehicleToMobile:
-    def __init__(
-        self,
-        timeout: float = 15.0,
-        smc_min_interval: float = 0.4,
-        parivahan_min_interval: float = 1.0,
-        cache_ttl: int = 300,
-    ):
+    def __init__(self, timeout: float = 10.0, cache_ttl: int = 300):
         self.timeout = timeout
-        self._smc_limiter = RequestRateLimiter(min_interval=smc_min_interval, jitter=0.2)
-        self._parivahan_limiter = RequestRateLimiter(
-            min_interval=parivahan_min_interval, jitter=0.4
-        )
-        self._cache = TTLCache(ttl_seconds=cache_ttl, max_size=512)
+        self._smc_limiter = RequestRateLimiter(min_interval=0.25, jitter=0.1)
+        self._parivahan_limiter = RequestRateLimiter(min_interval=0.6, jitter=0.2)
+        self._cache = TTLCache(ttl_seconds=cache_ttl, max_size=256)
 
     def _build_session(self, headers: dict | None = None) -> requests.Session:
-        """Create an isolated session with transport-level retries."""
         session = requests.Session()
         retry = Retry(
-            total=2,
-            connect=2,
-            read=2,
-            backoff_factor=0.5,
+            total=1,
+            connect=1,
+            read=1,
+            backoff_factor=0.25,
             status_forcelist=(429, 500, 502, 503, 504),
             allowed_methods=frozenset(["GET", "POST"]),
             raise_on_status=False,
         )
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=10)
+        adapter = HTTPAdapter(max_retries=retry)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
 
@@ -114,65 +97,56 @@ class VehicleToMobile:
         session.headers.update(base_headers)
         return session
 
-    def _sleep_paced(self, limiter: RequestRateLimiter, base_delay: float = 0.4) -> None:
+    def _sleep_paced(self, limiter: RequestRateLimiter, base_delay: float = 0.2) -> None:
         limiter.wait()
         if base_delay > 0:
-            time.sleep(base_delay + random.uniform(0.0, 0.25))
+            time.sleep(base_delay + random.uniform(0.0, 0.1))
 
     def fetch_vehicle_data(self, vehicle_number: str) -> dict | None:
-        """Fetch vehicle details from SMC Insurance using an isolated session."""
         vehicle_number = (vehicle_number or "").strip().upper()
         if not vehicle_number:
             return None
 
-        for attempt in range(2):
-            try:
-                with self._build_session({
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Referer": SMC_HOMEPAGE,
-                }) as session:
-                    self._smc_limiter.wait()
-                    home_res = session.get(SMC_HOMEPAGE, timeout=self.timeout)
-                    if home_res.status_code != 200:
-                        time.sleep(0.5 * (attempt + 1))
-                        continue
-
-                    mcbc_cookie = session.cookies.get("MCBC")
-                    if not mcbc_cookie:
-                        time.sleep(0.5 * (attempt + 1))
-                        continue
-
-                    payload = {
-                        "url": "GetVaahanDetailsByVehicleNo",
-                        "props": [vehicle_number, "", "0"],
-                    }
-                    api_headers = {
-                        "Accept": "application/json, text/plain, */*",
-                        "Content-Type": "application/json",
-                        "Origin": "https://www.smcinsurance.com",
-                        "Referer": SMC_HOMEPAGE,
-                        "Cookie": f"MCBC={mcbc_cookie}",
-                    }
-
-                    self._smc_limiter.wait()
-                    api_res = session.post(
-                        SMC_API, json=payload, headers=api_headers, timeout=self.timeout
-                    )
-                    if api_res.status_code != 200:
-                        time.sleep(0.5 * (attempt + 1))
-                        continue
-
-                    data = api_res.json()
-                    if isinstance(data, dict) and data.get("statusCode") == 200 and data.get("response"):
-                        return data["response"]
-
+        try:
+            with self._build_session({
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Referer": SMC_HOMEPAGE,
+            }) as session:
+                self._smc_limiter.wait()
+                home_res = session.get(SMC_HOMEPAGE, timeout=self.timeout)
+                if home_res.status_code != 200:
                     return None
 
-            except (requests.RequestException, ValueError) as exc:
-                print(f"SMC attempt {attempt + 1} failed: {exc}")
-                time.sleep(0.8 * (attempt + 1))
+                mcbc_cookie = session.cookies.get("MCBC")
+                if not mcbc_cookie:
+                    return None
 
-        return None
+                payload = {
+                    "url": "GetVaahanDetailsByVehicleNo",
+                    "props": [vehicle_number, "", "0"],
+                }
+                api_headers = {
+                    "Accept": "application/json, text/plain, */*",
+                    "Content-Type": "application/json",
+                    "Origin": "https://www.smcinsurance.com",
+                    "Referer": SMC_HOMEPAGE,
+                    "Cookie": f"MCBC={mcbc_cookie}",
+                }
+
+                self._smc_limiter.wait()
+                api_res = session.post(
+                    SMC_API, json=payload, headers=api_headers, timeout=self.timeout
+                )
+                if api_res.status_code != 200:
+                    return None
+
+                data = api_res.json()
+                if isinstance(data, dict) and data.get("statusCode") == 200 and data.get("response"):
+                    return data["response"]
+                return None
+        except Exception as exc:
+            print(f"SMC error: {exc}")
+            return None
 
     @staticmethod
     def _extract_viewstate(html_or_xml: str) -> str | None:
@@ -195,7 +169,6 @@ class VehicleToMobile:
         return None
 
     def fetch_mobile_parivahan(self, vehicle: str, last5: str) -> str | None:
-        """Fetch mobile number from Parivahan using an isolated session per attempt."""
         hp_url = (
             "https://vahan.parivahan.gov.in/vahanservice/vahan/ui/"
             "statevalidation/homepage.xhtml?statecd=Mzc2MzM2MzAzNjY0MzIzODM3NjIzNjY0MzY2MjM3NDQ0Yw=="
@@ -206,7 +179,6 @@ class VehicleToMobile:
             "https://vahan.parivahan.gov.in/vahanservice/vahan/ui/"
             "balanceservice/form_reschedule_fitness.xhtml"
         )
-
         ajax_headers = {
             "Accept": "application/xml, text/xml, */*; q=0.01",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -216,204 +188,186 @@ class VehicleToMobile:
             "Referer": hp_url,
         }
 
-        for attempt in range(2):
-            try:
-                with self._build_session({
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Encoding": "gzip, deflate",
-                }) as session:
-                    # Step 1: Homepage
-                    self._sleep_paced(self._parivahan_limiter, 0.5)
-                    r = session.get(hp_url, timeout=self.timeout)
-                    vs = self._extract_viewstate(r.text)
-                    if not vs:
-                        continue
+        try:
+            with self._build_session({
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Encoding": "gzip, deflate",
+            }) as session:
+                self._sleep_paced(self._parivahan_limiter, 0.2)
+                r = session.get(hp_url, timeout=self.timeout)
+                vs = self._extract_viewstate(r.text)
+                if not vs:
+                    return None
 
-                    cid_match = re.search(
-                        r'<div[^>]*id="(j_idt\d+)"[^>]*class="[^"]*ui-chkbox',
-                        r.text,
-                        re.I,
-                    )
-                    cid = cid_match.group(1) if cid_match else "j_idt193"
+                cid_match = re.search(
+                    r'<div[^>]*id="(j_idt\d+)"[^>]*class="[^"]*ui-chkbox',
+                    r.text,
+                    re.I,
+                )
+                cid = cid_match.group(1) if cid_match else "j_idt193"
 
-                    # Step 2: Select office
-                    self._sleep_paced(self._parivahan_limiter, 0.5)
-                    r = session.post(
-                        hb_url,
-                        data={
-                            "javax.faces.partial.ajax": "true",
-                            "javax.faces.source": "fit_c_office_to",
-                            "javax.faces.partial.execute": "fit_c_office_to",
-                            "javax.faces.behavior.event": "change",
-                            "javax.faces.partial.event": "change",
-                            "homepageformid": "homepageformid",
-                            "fit_c_office_to_input": "1",
-                            "javax.faces.ViewState": vs,
-                        },
-                        headers=ajax_headers,
-                        timeout=self.timeout,
-                    )
-                    vs = self._extract_viewstate(r.text) or vs
+                self._sleep_paced(self._parivahan_limiter, 0.2)
+                r = session.post(
+                    hb_url,
+                    data={
+                        "javax.faces.partial.ajax": "true",
+                        "javax.faces.source": "fit_c_office_to",
+                        "javax.faces.partial.execute": "fit_c_office_to",
+                        "javax.faces.behavior.event": "change",
+                        "javax.faces.partial.event": "change",
+                        "homepageformid": "homepageformid",
+                        "fit_c_office_to_input": "1",
+                        "javax.faces.ViewState": vs,
+                    },
+                    headers=ajax_headers,
+                    timeout=self.timeout,
+                )
+                vs = self._extract_viewstate(r.text) or vs
 
-                    # Step 3: Checkbox
-                    self._sleep_paced(self._parivahan_limiter, 0.5)
-                    r = session.post(
-                        hb_url,
-                        data={
-                            "javax.faces.partial.ajax": "true",
-                            "javax.faces.source": cid,
-                            "javax.faces.partial.execute": cid,
-                            "javax.faces.partial.render": "proccedHomeButtonId",
-                            "javax.faces.behavior.event": "change",
-                            "homepageformid": "homepageformid",
-                            f"{cid}_input": "on",
-                            "javax.faces.ViewState": vs,
-                        },
-                        headers=ajax_headers,
-                        timeout=self.timeout,
-                    )
-                    vs = self._extract_viewstate(r.text) or vs
+                self._sleep_paced(self._parivahan_limiter, 0.2)
+                r = session.post(
+                    hb_url,
+                    data={
+                        "javax.faces.partial.ajax": "true",
+                        "javax.faces.source": cid,
+                        "javax.faces.partial.execute": cid,
+                        "javax.faces.partial.render": "proccedHomeButtonId",
+                        "javax.faces.behavior.event": "change",
+                        "homepageformid": "homepageformid",
+                        f"{cid}_input": "on",
+                        "javax.faces.ViewState": vs,
+                    },
+                    headers=ajax_headers,
+                    timeout=self.timeout,
+                )
+                vs = self._extract_viewstate(r.text) or vs
 
-                    # Step 4: Proceed button
-                    self._sleep_paced(self._parivahan_limiter, 0.5)
-                    r = session.post(
-                        hb_url,
-                        data={
-                            "javax.faces.partial.ajax": "true",
-                            "javax.faces.source": "proccedHomeButtonId",
-                            "javax.faces.partial.execute": "@all",
-                            "proccedHomeButtonId": "proccedHomeButtonId",
-                            "homepageformid": "homepageformid",
-                            f"{cid}_input": "on",
-                            "javax.faces.ViewState": vs,
-                        },
-                        headers=ajax_headers,
-                        timeout=self.timeout,
-                    )
-                    vs = self._extract_viewstate(r.text) or vs
+                self._sleep_paced(self._parivahan_limiter, 0.2)
+                r = session.post(
+                    hb_url,
+                    data={
+                        "javax.faces.partial.ajax": "true",
+                        "javax.faces.source": "proccedHomeButtonId",
+                        "javax.faces.partial.execute": "@all",
+                        "proccedHomeButtonId": "proccedHomeButtonId",
+                        "homepageformid": "homepageformid",
+                        f"{cid}_input": "on",
+                        "javax.faces.ViewState": vs,
+                    },
+                    headers=ajax_headers,
+                    timeout=self.timeout,
+                )
+                vs = self._extract_viewstate(r.text) or vs
 
-                    # Step 5: Dialog button
-                    dlg_match = re.search(
-                        r'id="(j_idt\d+)"[^>]*class="[^"]*ui-button',
-                        r.text,
-                        re.I,
-                    )
-                    dlg = dlg_match.group(1) if dlg_match else "j_idt536"
+                dlg_match = re.search(
+                    r'id="(j_idt\d+)"[^>]*class="[^"]*ui-button',
+                    r.text,
+                    re.I,
+                )
+                dlg = dlg_match.group(1) if dlg_match else "j_idt536"
 
-                    self._sleep_paced(self._parivahan_limiter, 0.5)
-                    r = session.post(
-                        hb_url,
-                        data={
-                            "javax.faces.partial.ajax": "true",
-                            "javax.faces.source": dlg,
-                            "javax.faces.partial.execute": "@all",
-                            dlg: dlg,
-                            "homepageformid": "homepageformid",
-                            f"{cid}_input": "on",
-                            "javax.faces.ViewState": vs,
-                        },
-                        headers=ajax_headers,
-                        timeout=self.timeout,
-                    )
-                    vs = self._extract_viewstate(r.text) or vs
+                self._sleep_paced(self._parivahan_limiter, 0.2)
+                r = session.post(
+                    hb_url,
+                    data={
+                        "javax.faces.partial.ajax": "true",
+                        "javax.faces.source": dlg,
+                        "javax.faces.partial.execute": "@all",
+                        dlg: dlg,
+                        "homepageformid": "homepageformid",
+                        f"{cid}_input": "on",
+                        "javax.faces.ViewState": vs,
+                    },
+                    headers=ajax_headers,
+                    timeout=self.timeout,
+                )
+                vs = self._extract_viewstate(r.text) or vs
 
-                    # Step 6: Login page
-                    self._sleep_paced(self._parivahan_limiter, 1.0)
-                    r = session.get(
-                        li_url + "?faces-redirect=true",
-                        headers={"Referer": hp_url},
-                        timeout=self.timeout,
-                    )
-                    vs = self._extract_viewstate(r.text)
-                    if not vs:
-                        continue
+                self._sleep_paced(self._parivahan_limiter, 0.3)
+                r = session.get(
+                    li_url + "?faces-redirect=true",
+                    headers={"Referer": hp_url},
+                    timeout=self.timeout,
+                )
+                vs = self._extract_viewstate(r.text)
+                if not vs:
+                    return None
 
-                    # Step 7: Login
-                    fit_match = re.search(
-                        r'id="(j_idt\d+)"[^>]*name="\1"[^>]*type="submit"',
-                        r.text,
-                        re.I,
-                    )
-                    fit = fit_match.group(1) if fit_match else "j_idt506"
+                fit_match = re.search(
+                    r'id="(j_idt\d+)"[^>]*name="\1"[^>]*type="submit"',
+                    r.text,
+                    re.I,
+                )
+                fit = fit_match.group(1) if fit_match else "j_idt506"
 
-                    self._sleep_paced(self._parivahan_limiter, 1.0)
-                    session.post(
-                        li_url,
-                        data={
-                            "loginForm": "loginForm",
-                            fit: fit,
-                            "javax.faces.ViewState": vs,
-                            "fitbalcTest": "fitbalcTest",
-                            "pur_cd": "86",
-                        },
-                        headers={
-                            "Content-Type": "application/x-www-form-urlencoded",
-                            "Origin": "https://vahan.parivahan.gov.in",
-                            "Referer": li_url + "?faces-redirect=true",
-                        },
-                        timeout=self.timeout,
-                    )
+                self._sleep_paced(self._parivahan_limiter, 0.3)
+                session.post(
+                    li_url,
+                    data={
+                        "loginForm": "loginForm",
+                        fit: fit,
+                        "javax.faces.ViewState": vs,
+                        "fitbalcTest": "fitbalcTest",
+                        "pur_cd": "86",
+                    },
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Origin": "https://vahan.parivahan.gov.in",
+                        "Referer": li_url + "?faces-redirect=true",
+                    },
+                    timeout=self.timeout,
+                )
 
-                    # Step 8: Form page
-                    self._sleep_paced(self._parivahan_limiter, 1.0)
-                    r = session.get(
-                        fr_url,
-                        headers={"Referer": li_url + "?faces-redirect=true"},
-                        timeout=self.timeout,
-                    )
-                    vs = self._extract_viewstate(r.text)
-                    if not vs:
-                        continue
+                self._sleep_paced(self._parivahan_limiter, 0.3)
+                r = session.get(
+                    fr_url,
+                    headers={"Referer": li_url + "?faces-redirect=true"},
+                    timeout=self.timeout,
+                )
+                vs = self._extract_viewstate(r.text)
+                if not vs:
+                    return None
 
-                    # Step 9: Validate
-                    self._sleep_paced(self._parivahan_limiter, 0.5)
-                    r = session.post(
-                        fr_url,
-                        data={
-                            "javax.faces.partial.ajax": "true",
-                            "javax.faces.source": "balanceFeesFine:validate_dtls",
-                            "javax.faces.partial.execute": "@all",
-                            "javax.faces.partial.render": "balanceFeesFine:auth_panel",
-                            "balanceFeesFine:validate_dtls": "balanceFeesFine:validate_dtls",
-                            "balanceFeesFine": "balanceFeesFine",
-                            "balanceFeesFine:tf_reg_no": vehicle,
-                            "balanceFeesFine:tf_chasis_no": last5,
-                            "javax.faces.ViewState": vs,
-                        },
-                        headers={**ajax_headers, "Referer": fr_url},
-                        timeout=self.timeout,
-                    )
-                    body = r.text
+                self._sleep_paced(self._parivahan_limiter, 0.2)
+                r = session.post(
+                    fr_url,
+                    data={
+                        "javax.faces.partial.ajax": "true",
+                        "javax.faces.source": "balanceFeesFine:validate_dtls",
+                        "javax.faces.partial.execute": "@all",
+                        "javax.faces.partial.render": "balanceFeesFine:auth_panel",
+                        "balanceFeesFine:validate_dtls": "balanceFeesFine:validate_dtls",
+                        "balanceFeesFine": "balanceFeesFine",
+                        "balanceFeesFine:tf_reg_no": vehicle,
+                        "balanceFeesFine:tf_chasis_no": last5,
+                        "javax.faces.ViewState": vs,
+                    },
+                    headers={**ajax_headers, "Referer": fr_url},
+                    timeout=self.timeout,
+                )
+                body = r.text
 
-                    patterns = [
-                        r'id="balanceFeesFine:tf_mobile"[^>]*value="(\d{10})"',
-                        r'value="(\d{10})"[^>]*id="balanceFeesFine:tf_mobile"',
-                        r'balanceFeesFine:tf_mobile[^>]*value="(\d{10})"',
-                    ]
-                    for pattern in patterns:
-                        match = re.search(pattern, body, re.I)
-                        if match and re.match(r"^[6-9]\d{9}$", match.group(1)):
-                            return match.group(1)
+                patterns = [
+                    r'id="balanceFeesFine:tf_mobile"[^>]*value="(\d{10})"',
+                    r'value="(\d{10})"[^>]*id="balanceFeesFine:tf_mobile"',
+                    r'balanceFeesFine:tf_mobile[^>]*value="(\d{10})"',
+                ]
+                for pattern in patterns:
+                    match = re.search(pattern, body, re.I)
+                    if match and re.match(r"^[6-9]\d{9}$", match.group(1)):
+                        return match.group(1)
 
-                    nums = re.findall(r"\b[6-9]\d{9}\b", body)
-                    if nums:
-                        return nums[0]
-
-            except requests.RequestException as exc:
-                print(f"Parivahan attempt {attempt + 1} failed: {exc}")
-
-            if attempt == 0:
-                time.sleep(3.0 + random.uniform(0.5, 1.5))
+                nums = re.findall(r"\b[6-9]\d{9}\b", body)
+                if nums:
+                    return nums[0]
+        except Exception as exc:
+            print(f"Parivahan error: {exc}")
 
         return None
 
     def fetch_mobile(
         self, vehicle_number: str, include_mobile: bool = False, use_cache: bool = True
     ) -> dict:
-        """
-        Fetch vehicle details (fast by default).
-        Set include_mobile=True only when Parivahan lookup is explicitly needed.
-        """
         clean_vehicle = (vehicle_number or "").strip().upper()
         if not clean_vehicle:
             return {"success": False, "error": "Vehicle number is required"}
@@ -482,9 +436,6 @@ class VehicleToMobile:
             return {"success": False, "error": f"Unexpected error: {exc}"}
 
 
-# ============================================
-# FLASK API
-# ============================================
 app = Flask(__name__)
 fetcher = VehicleToMobile()
 API_KEY = os.environ.get("API_KEY", "").strip()
